@@ -309,10 +309,10 @@ static BOOLEAN MapGuardMappingStillValid(PHVMM_GPA_MAPPING pMapping)
 	PVM_PROCESS_CONTEXT pPartitionHandle;
 	VM_LAYOUT Layout;
 	PPFN_NUMBER MdlPfns;
+	UCHAR Scratch[VID_HOST_PFN_STRIDE];
 	UINT64 Pages = pMapping->MappedBytes / PAGE_SIZE;
 	UINT64 Samples[3];
 	ULONG s;
-	BOOLEAN Valid = TRUE;
 
 	if (pMapping->Vmwp != NULL && PsGetProcessExitStatus(pMapping->Vmwp) != STATUS_PENDING) {
 		return FALSE;
@@ -332,39 +332,19 @@ static BOOLEAN MapGuardMappingStillValid(PHVMM_GPA_MAPPING pMapping)
 	Samples[1] = Pages / 2;
 	Samples[2] = Pages - 1;
 
-	__try {
-		for (s = 0; s < 3 && Valid; s++) {
-			UINT64 Page = pMapping->GpaStartPage + Samples[s];
-			PGPAR_OBJECT objGpar = VidGetGparObjectForGpa(pPartitionHandle, &Layout, Page);
-			PMEMORY_BLOCK objMBlock;
-			PCHAR pArray;
-			ULONG64 HostPfn;
+	for (s = 0; s < 3; s++) {
+		VID_GPA_RANGE Range;
+		PFN_NUMBER Frame;
+		UINT64 Page = pMapping->GpaStartPage + Samples[s];
 
-			if (objGpar == NULL || Page < objGpar->GpaIndexStart || Page > objGpar->GpaIndexEnd) {
-				Valid = FALSE;
-				break;
-			}
-			objMBlock = (PMEMORY_BLOCK)*(PVOID*)((PCHAR)objGpar + Layout.ObjMblockOffset);
-			if (objMBlock == NULL) {
-				Valid = FALSE;
-				break;
-			}
-			pArray = (PCHAR)*(PVOID*)((PCHAR)objMBlock + Layout.GuestGpaArrayOffset);
-			if (pArray == NULL) {
-				Valid = FALSE;
-				break;
-			}
-			HostPfn = *(PULONG)(pArray + 0x10 * (Page - objGpar->GpaIndexStart));
-			if (HostPfn != (ULONG64)MdlPfns[Samples[s]]) {
-				Valid = FALSE;
-			}
+		if (VidFindBackedRange(pPartitionHandle, &Layout, Page, &Range) != 0 ||
+			VidReadHostFrames(&Range, Page, 1, &Frame, Scratch) != 1 ||
+			Frame != MdlPfns[Samples[s]]) {
+			return FALSE;
 		}
 	}
-	__except (EXCEPTION_EXECUTE_HANDLER) {
-		Valid = FALSE;
-	}
 
-	return Valid;
+	return TRUE;
 }
 
 //

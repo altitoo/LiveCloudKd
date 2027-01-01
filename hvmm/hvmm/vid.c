@@ -5,35 +5,60 @@ PVOID g_vmmemHandle = NULL;
 EPROCESS_INTERNALS EprocessInternalData = { 0 };
 
 //
-// Discovered vid.sys layout, found once by signature scan and reused. The moving offsets are
-// vid.sys-build constants, the same for every partition on one host, so the first successful
-// discovery is cached here and only the per-partition shape check is redone. Scanning by
-// signature is what keeps the driver working across Windows builds.
-//
-
-static VM_LAYOUT g_DiscoveredLayout = { 0 };
-
-static ULONG64 VidHighestHostPfn(VOID);
-
-//
 // The last classic read that failed, for the layout query. Diagnostic only.
 //
 
 static HVMM_LAST_READ_FAIL g_LastReadFail = { 0 };
 
 //
-// True when p is a canonical kernel address whose page is resident. Reject anything below
-// the kernel half before touching MmIsAddressValid, so a
-// stray user or non-canonical pointer never reaches it. Every candidate pointer in a scan goes
-// through here before it is dereferenced, and the scans themselves run under __try.
+// MmCopyMemory answers an error for a kernel address that is not there, where a plain read, or
+// one under __try, is a bugcheck.
 //
 
-static BOOLEAN VidProbe(PVOID p)
+BOOLEAN VidReadKernel(PVOID Dest, const VOID *Source, SIZE_T Size)
 {
-	if ((ULONG64)p < 0xffff800000000000ULL) {
+	MM_COPY_ADDRESS Address;
+	SIZE_T Copied = 0;
+
+	if ((ULONG64)Source < 0xffff800000000000ULL || (ULONG64)Source + Size < (ULONG64)Source) {
 		return FALSE;
 	}
-	return MmIsAddressValid(p);
+	Address.VirtualAddress = (PVOID)Source;
+	return NT_SUCCESS(MmCopyMemory(Dest, Address, Size, MM_COPY_MEMORY_VIRTUAL, &Copied)) && Copied == Size;
+}
+
+//
+// Copy up to Size bytes, a page of the source at a time, and stop at the first page that is not
+// there. Returns how many bytes were copied.
+//
+
+static ULONG VidReadKernelPrefix(PCHAR Dest, PCHAR Source, ULONG Size)
+{
+	ULONG Done = 0;
+
+	while (Done < Size) {
+		ULONG Chunk = PAGE_SIZE - (ULONG)(((ULONG_PTR)Source + Done) & (PAGE_SIZE - 1));
+		if (Chunk > Size - Done) {
+			Chunk = Size - Done;
+		}
+		if (!VidReadKernel(Dest + Done, Source + Done, Chunk)) {
+			break;
+		}
+		Done += Chunk;
+	}
+	return Done;
+}
+
+//
+// The VmType field at its fixed place, which only tells containers apart. 0 when unreadable.
+//
+
+static ULONG VidReadVmType(PVM_PROCESS_CONTEXT ctx)
+{
+	ULONG VmType = VidVmTypeUnknown;
+
+	VidReadField(ctx, FIELD_OFFSET(VM_PROCESS_CONTEXT, VmType), &VmType);
+	return VmType;
 }
 
 //
@@ -46,423 +71,19 @@ static PARTITION_LAYOUT_QUERY_OUTPUT g_LastEnumLayout = { 0 };
 static VOID VidFillLayoutReport(PCHAR ctx, PVM_LAYOUT Layout, PPARTITION_LAYOUT_QUERY_OUTPUT Output)
 {
 	RtlZeroMemory(Output, sizeof(*Output));
-	__try {
-		if (VidProbe(ctx)) {
-			Output->Signature = *(PULONG)ctx;
-		}
-		Output->ScanFlags = Layout->ScanFlags;
-		Output->IsFullVm = Layout->IsFullVm ? 1 : 0;
-		Output->UsrVmType = Layout->UsrVmType;
-		Output->NameOffset = Layout->NameOffset;
-		Output->PartitionIdOffset = Layout->PartitionIdOffset;
-		Output->MblockArrayOffset = Layout->MblockArrayOffset;
-		Output->GparHandleOffset = Layout->GparHandleOffset;
-		Output->GparCountOffset = Layout->GparCountOffset;
-		Output->ObjMblockOffset = Layout->ObjMblockOffset;
-		Output->GuestGpaArrayOffset = Layout->GuestGpaArrayOffset;
-		if (VidProbe(ctx + Layout->PartitionIdOffset)) {
-			Output->PartitionId = *(PULONG64)(ctx + Layout->PartitionIdOffset);
-		}
-		Output->ContextBytes = 0;
-		while (Output->ContextBytes < HVMM_CONTEXT_DUMP_BYTES && VidProbe(ctx + Output->ContextBytes)) {
-			ULONG chunk = PAGE_SIZE - (((ULONG_PTR)ctx + Output->ContextBytes) & (PAGE_SIZE - 1));
-			if (chunk > HVMM_CONTEXT_DUMP_BYTES - Output->ContextBytes) {
-				chunk = HVMM_CONTEXT_DUMP_BYTES - Output->ContextBytes;
-			}
-			RtlCopyMemory(Output->Context + Output->ContextBytes, ctx + Output->ContextBytes, chunk);
-			Output->ContextBytes += chunk;
-		}
-	}
-	__except (EXCEPTION_EXECUTE_HANDLER) {
-		KDbgLog("VidFillLayoutReport: exception", GetExceptionCode());
-	}
-}
-
-//
-// One code unit of a partition friendly name: printable ASCII in the low byte (0x1d < c < 0x7f).
-//
-
-static BOOLEAN VidNameChar(UCHAR c)
-{
-	return (c > 0x1d) && (c < 0x7f);
-}
-
-//
-// Find the FriendlyName offset inside the "Prtn" context. Scan [0x60..0x260) for
-// two inline UTF-16 code units that look like a name (printable low byte, zero high byte) and
-// whose partition id at name+0x200 is a small non-zero value. On a hit the
-// PartitionId offset is name+0x200. Leaves the 2018 pair (0x78 / 0x278) if nothing fits.
-//
-
-static BOOLEAN VidScanNameOffset(PCHAR ctx, PULONG pNameOffset, PULONG pIdOffset)
-{
-	ULONG off;
-
-	for (off = 0x60; off < 0x260; off += 8) {
-		PCHAR p = ctx + off;
-		ULONG64 id;
-
-		if (!VidProbe(p) || !VidProbe(p + 0x200)) {
-			continue;
-		}
-		if (p[1] != 0 || p[3] != 0 || p[5] != 0 || p[7] != 0) {
-			continue;
-		}
-		if (!VidNameChar((UCHAR)p[0]) || !VidNameChar((UCHAR)p[2])) {
-			continue;
-		}
-		id = *(PULONG64)(p + 0x200) - 1;
-		if (id < 0xfffe) {
-			*pNameOffset = off;
-			*pIdOffset = off + 0x200;
-			return TRUE;
-		}
-	}
-	return FALSE;
-}
-
-//
-// Find the GPAR_BLOCK_HANDLE offset inside the "Prtn" context, plus the count offset inside that
-// handle and the first "Gpar" object it points at. Scan [0x800..0x4000) for a
-// pointer (the handle) whose GparArray at handle+0x8 holds, at index 0, a "Gpar" object
-// The count sits at handle+0x14 when the handle's owner (handle[0]) is itself a
-// "Prtn" partition, else at +0x18.
-//
-
-static BOOLEAN VidScanGparHandleOffset(PCHAR ctx, PULONG pHandleOffset, PULONG pCountOffset, PGPAR_OBJECT* pFirstGpar)
-{
-	ULONG off;
-
-	for (off = 0x800; off < 0x4000; off += 8) {
-		PCHAR handle;
-		PCHAR gparArray;
-		PGPAR_OBJECT firstGpar;
-		PCHAR owner;
-
-		if (!VidProbe(ctx + off)) {
-			continue;
-		}
-		handle = *(PCHAR*)(ctx + off);
-		if (!VidProbe(handle + 8)) {
-			continue;
-		}
-		gparArray = *(PCHAR*)(handle + 8);
-		if (!VidProbe(gparArray)) {
-			continue;
-		}
-		firstGpar = *(PGPAR_OBJECT*)gparArray;
-		if (!VidProbe(firstGpar) || *(PULONG)firstGpar != VID_SIG_GPAR) {
-			continue;
-		}
-
-		*pHandleOffset = off;
-		owner = VidProbe(handle) ? *(PCHAR*)handle : NULL;
-		if (owner != NULL && VidProbe(owner) && *(PULONG)owner == VID_SIG_PRTN) {
-			*pCountOffset = 0x14;
-		} else {
-			*pCountOffset = 0x18;
-		}
-		*pFirstGpar = firstGpar;
-		return TRUE;
-	}
-	return FALSE;
-}
-
-//
-// Find the objMBlock offset inside a "Gpar" object. Scan [0x90..0x300) for a
-// pointer to a "Mb  " block. SomeGpaOffset / VmmMemGpaOffset sit right after it.
-//
-
-static BOOLEAN VidScanObjMblockOffset(PCHAR gpar, PULONG pObjMblockOffset)
-{
-	ULONG off;
-
-	for (off = 0x90; off < 0x300; off += 8) {
-		PMEMORY_BLOCK mb;
-
-		if (!VidProbe(gpar + off)) {
-			continue;
-		}
-		mb = *(PMEMORY_BLOCK*)(gpar + off);
-		if (VidProbe(mb) && *(PULONG)mb == VID_SIG_MB) {
-			*pObjMblockOffset = off;
-			return TRUE;
-		}
-	}
-	return FALSE;
-}
-
-//
-// Find the host-PFN array offset inside a "Mb  " block. Scan [0x40..0x200) for a
-// pointer whose entries (0x10 stride) start 1,2,3,4,5 in their low byte - the
-// shape of the guest-to-host page map.
-//
-
-static BOOLEAN VidScanGuestGpaArrayOffset(PCHAR mblock, PULONG pArrayOffset)
-{
-	ULONG off;
-
-	for (off = 0x40; off < 0x200; off += 8) {
-		PCHAR arr;
-
-		if (!VidProbe(mblock + off)) {
-			continue;
-		}
-		arr = *(PCHAR*)(mblock + off);
-		if (VidProbe(arr) && VidProbe(arr + 0x50) &&
-			arr[0x10] == 1 && arr[0x20] == 2 && arr[0x30] == 3 &&
-			arr[0x40] == 4 && arr[0x50] == 5) {
-			*pArrayOffset = off;
-			return TRUE;
-		}
-	}
-	return FALSE;
-}
-
-//
-// Find the MEMORY_BLOCK_ARRAY offset inside the "Prtn" context. Scan
-// [0x800..0x4000) for a pointer P whose element 1 (P+8) is a "Mb  " block.
-// Best effort: only the mblock-info diagnostic path uses it, the read path does not.
-//
-
-static BOOLEAN VidScanMblockArrayOffset(PCHAR ctx, PULONG pArrayOffset)
-{
-	ULONG off;
-
-	for (off = 0x800; off < 0x4000; off += 8) {
-		PCHAR arr;
-		PMEMORY_BLOCK mb;
-
-		if (!VidProbe(ctx + off)) {
-			continue;
-		}
-		arr = *(PCHAR*)(ctx + off);
-		if (!VidProbe(arr + 8)) {
-			continue;
-		}
-		mb = *(PMEMORY_BLOCK*)(arr + 8);
-		if (VidProbe(mb) && *(PULONG)mb == VID_SIG_MB) {
-			*pArrayOffset = off;
-			return TRUE;
-		}
-	}
-	return FALSE;
-}
-
-//
-// True when this partition is a full, host-page-backed VM: a "Prtn" context whose GPAR handle
-// leads to a "Gpar" object, whose objMBlock is a "Mb  " block with a host-PFN array. This is the
-// shape the read path needs, and it gates the full-VM path instead of
-// reading VmType at a fixed offset. Re-checked per partition against the cached offsets.
-//
-
-static BOOLEAN VidValidateFullVm(PCHAR ctx, PVM_LAYOUT lay)
-{
-	BOOLEAN result = FALSE;
-
-	__try {
-		PCHAR handle;
-		PCHAR gparArray;
-		PGPAR_OBJECT firstGpar;
-		PMEMORY_BLOCK mb;
-		PCHAR arr;
-
-		if (!VidProbe(ctx) || *(PULONG)ctx != VID_SIG_PRTN) {
-			return FALSE;
-		}
-		if (!VidProbe(ctx + lay->GparHandleOffset)) {
-			return FALSE;
-		}
-		handle = *(PCHAR*)(ctx + lay->GparHandleOffset);
-		if (!VidProbe(handle + 8)) {
-			return FALSE;
-		}
-		gparArray = *(PCHAR*)(handle + 8);
-		if (!VidProbe(gparArray)) {
-			return FALSE;
-		}
-		firstGpar = *(PGPAR_OBJECT*)gparArray;
-		if (!VidProbe(firstGpar) || *(PULONG)firstGpar != VID_SIG_GPAR) {
-			return FALSE;
-		}
-		if (!VidProbe((PCHAR)firstGpar + lay->ObjMblockOffset)) {
-			return FALSE;
-		}
-		mb = *(PMEMORY_BLOCK*)((PCHAR)firstGpar + lay->ObjMblockOffset);
-		if (!VidProbe(mb) || *(PULONG)mb != VID_SIG_MB) {
-			return FALSE;
-		}
-		if (!VidProbe((PCHAR)mb + lay->GuestGpaArrayOffset)) {
-			return FALSE;
-		}
-		arr = *(PCHAR*)((PCHAR)mb + lay->GuestGpaArrayOffset);
-		if (!VidProbe(arr)) {
-			return FALSE;
-		}
-		result = TRUE;
-	}
-	__except (EXCEPTION_EXECUTE_HANDLER) {
-		result = FALSE;
-	}
-	return result;
-}
-
-//
-// Work out where every moving field of one partition sits. Full VMs (the only ones this path
-// reads) are host-page backed and carry the "Prtn"/"Gpar"/"Mb  " structures; a container or exo
-// partition does not, so it is left with IsFullVm FALSE and the caller falls back to the old path.
-//
-// The offsets are found once and cached (see g_DiscoveredLayout); anything a scan cannot find
-// keeps its 2018 fallback, so a partial failure degrades to the old behaviour, never a wrong read.
-// pLayout always comes back filled with usable offsets; the BOOLEAN says whether this context is a
-// "Prtn" partition we could reason about.
-//
-
-BOOLEAN VidResolveLayout(PVM_PROCESS_CONTEXT pPartitionHandle, PVM_LAYOUT pLayout)
-{
-	PCHAR ctx = (PCHAR)pPartitionHandle;
-	VM_LAYOUT local;
-	BOOLEAN discovered = FALSE;
-
-	RtlZeroMemory(pLayout, sizeof(VM_LAYOUT));
-	pLayout->Context = pPartitionHandle;
-	pLayout->NameOffset = PARTITION_NAME_1803_OFFSET;
-	pLayout->PartitionIdOffset = PARTITION_ID_1803_OFFSET;
-	pLayout->GparHandleOffset = 0x1520;
-	pLayout->GparCountOffset = 0x14;
-	pLayout->MblockArrayOffset = 0x1218;
-	pLayout->ObjMblockOffset = 0x170;
-	pLayout->SomeGpaOffset = 0x178;
-	pLayout->VmmMemGpaOffset = 0x180;
-	pLayout->GuestGpaArrayOffset = 0xF0;
-	pLayout->UsrVmType = UsrVidVmTypeUnknown;
-
-	if (pPartitionHandle == NULL) {
-		return FALSE;
-	}
-
-	RtlZeroMemory(&local, sizeof(local));
-
-	__try {
-		if (!VidProbe(ctx) || *(PULONG)ctx != VID_SIG_PRTN) {
-			KDbgPrintString("VidResolveLayout: not a Prtn partition context");
-			return FALSE;
-		}
-
-		if (g_DiscoveredLayout.Resolved) {
-			local = g_DiscoveredLayout;
-			local.ScanFlags |= VID_SCAN_CACHED;
-			discovered = TRUE;
-		} else {
-			PGPAR_OBJECT firstGpar = NULL;
-			BOOLEAN haveName, haveGpar, haveObjMb = FALSE, haveArray = FALSE, haveMbArray;
-
-			local.NameOffset = PARTITION_NAME_1803_OFFSET;
-			local.PartitionIdOffset = PARTITION_ID_1803_OFFSET;
-			local.GparHandleOffset = 0x1520;
-			local.GparCountOffset = 0x14;
-			local.MblockArrayOffset = 0x1218;
-			local.ObjMblockOffset = 0x170;
-			local.SomeGpaOffset = 0x178;
-			local.VmmMemGpaOffset = 0x180;
-			local.GuestGpaArrayOffset = 0xF0;
-
-			haveName = VidScanNameOffset(ctx, &local.NameOffset, &local.PartitionIdOffset);
-			haveGpar = VidScanGparHandleOffset(ctx, &local.GparHandleOffset, &local.GparCountOffset, &firstGpar);
-
-			//
-			// The two inner scans need a GPA range whose memory block is host backed. Not every
-			// range is (a small one may hold no pages yet), so walk the whole GPAR array and
-			// take the first range where both scans succeed.
-			//
-
-			if (haveGpar && firstGpar != NULL) {
-				PCHAR handle = *(PCHAR*)(ctx + local.GparHandleOffset);
-				PVOID *gparArray = *(PVOID**)(handle + 8);
-				UINT32 count = *(PUINT32)(handle + local.GparCountOffset);
-				UINT32 k;
-
-				if (count > 4096) {
-					count = 4096;
-				}
-
-				for (k = 0; k < count && !(haveObjMb && haveArray); k++) {
-					PCHAR gpar;
-					PMEMORY_BLOCK mblock;
-
-					if (!VidProbe(gparArray + k)) {
-						continue;
-					}
-					gpar = (PCHAR)gparArray[k];
-					if (!VidProbe(gpar) || *(PULONG)gpar != VID_SIG_GPAR) {
-						continue;
-					}
-
-					haveObjMb = VidScanObjMblockOffset(gpar, &local.ObjMblockOffset);
-					haveArray = FALSE;
-					if (!haveObjMb) {
-						continue;
-					}
-
-					local.SomeGpaOffset = local.ObjMblockOffset + 0x8;
-					local.VmmMemGpaOffset = local.ObjMblockOffset + 0x10;
-					mblock = *(PMEMORY_BLOCK*)(gpar + local.ObjMblockOffset);
-					if (VidProbe(mblock)) {
-						haveArray = VidScanGuestGpaArrayOffset((PCHAR)mblock, &local.GuestGpaArrayOffset);
-					}
-				}
-			}
-			haveMbArray = VidScanMblockArrayOffset(ctx, &local.MblockArrayOffset);
-
-			local.ScanFlags =
-				(haveName ? VID_SCAN_NAME : 0) |
-				(haveGpar ? VID_SCAN_GPAR : 0) |
-				(haveObjMb ? VID_SCAN_OBJMBLOCK : 0) |
-				(haveArray ? VID_SCAN_GPA_ARRAY : 0) |
-				(haveMbArray ? VID_SCAN_MBLOCKARRAY : 0);
-
-			if (haveName && haveGpar && haveObjMb && haveArray) {
-				local.Context = pPartitionHandle;
-				local.Resolved = TRUE;
-				g_DiscoveredLayout = local;
-				discovered = TRUE;
-				KDbgPrintString("VidResolveLayout: layout discovered by signature scan");
-			}
-		}
-	}
-	__except (EXCEPTION_EXECUTE_HANDLER) {
-		KDbgLog("VidResolveLayout: exception during scan", GetExceptionCode());
-		return FALSE;
-	}
-
-	if (!discovered) {
-		//
-		// Prtn context but the full-VM chain was not found (a container / exo partition, or a
-		// vid.sys shape we do not know). Report it as resolved-but-not-full so the caller takes
-		// the old path; the fallback offsets above stay in place.
-		//
-		pLayout->Resolved = TRUE;
-		pLayout->IsFullVm = FALSE;
-		pLayout->ScanFlags = local.ScanFlags;
-		return TRUE;
-	}
-
-	pLayout->NameOffset = local.NameOffset;
-	pLayout->PartitionIdOffset = local.PartitionIdOffset;
-	pLayout->GparHandleOffset = local.GparHandleOffset;
-	pLayout->GparCountOffset = local.GparCountOffset;
-	pLayout->MblockArrayOffset = local.MblockArrayOffset;
-	pLayout->ObjMblockOffset = local.ObjMblockOffset;
-	pLayout->SomeGpaOffset = local.SomeGpaOffset;
-	pLayout->VmmMemGpaOffset = local.VmmMemGpaOffset;
-	pLayout->GuestGpaArrayOffset = local.GuestGpaArrayOffset;
-	pLayout->ScanFlags = local.ScanFlags;
-	pLayout->Resolved = TRUE;
-
-	pLayout->IsFullVm = VidValidateFullVm(ctx, pLayout);
-	pLayout->UsrVmType = pLayout->IsFullVm ? UsrVidVmTypeFullWinSrvVM : UsrVidVmTypeUnknown;
-
-	return TRUE;
+	VidReadField(ctx, 0, &Output->Signature);
+	Output->ScanFlags = Layout->ScanFlags;
+	Output->IsFullVm = Layout->IsFullVm ? 1 : 0;
+	Output->UsrVmType = Layout->UsrVmType;
+	Output->NameOffset = Layout->NameOffset;
+	Output->PartitionIdOffset = Layout->PartitionIdOffset;
+	Output->MblockArrayOffset = Layout->MblockArrayOffset;
+	Output->GparHandleOffset = Layout->GparHandleOffset;
+	Output->GparCountOffset = Layout->GparCountOffset;
+	Output->ObjMblockOffset = Layout->ObjMblockOffset;
+	Output->GuestGpaArrayOffset = Layout->GuestGpaArrayOffset;
+	VidReadField(ctx, Layout->PartitionIdOffset, &Output->PartitionId);
+	Output->ContextBytes = VidReadKernelPrefix((PCHAR)Output->Context, ctx, HVMM_CONTEXT_DUMP_BYTES);
 }
 
 //
@@ -608,183 +229,46 @@ BOOLEAN VidIOCTLEnableProcessProtection(PCHAR pBuffer, ULONG len)
 
 
 //
-//Get MBlock index in array for vid.dll!VidReadWriteMemoryBlockPageRange
-//
-
-MB_HANDLE VidGetMbBlockIndex(PVM_PROCESS_CONTEXT pPartitionHandle, PMEMORY_BLOCK MbBlock)
-{
-	PMEMORY_BLOCK_ARRAY objMBlockArray = NULL;
-	PVOID objMBlockAddress = NULL;
-	ULONG64 Index = 0;
-	ULONG64* pBlocks;
-
-	DbgBreakPoint();
-
-	objMBlockArray = pPartitionHandle->ArrayOfMblocks;
-
-	if (objMBlockArray == 0) {
-
-		objMBlockArray = pPartitionHandle->ArrayOfMblocks20H1;
-
-		if (objMBlockArray == 0) {
-			KDbgPrintString("Something wrong with objMBlockArray offset");
-			return NULL;
-		}
-	}
-
-	for (ULONG64 i = 1; i < objMBlockArray->Count; i++) // start from 2nd element, 1st element is count 
-	{
-		
-		pBlocks = (PULONG64)objMBlockArray;
-		objMBlockAddress = (PVOID)pBlocks[i];
-		//objMBlockAddress = (PVOID) *((PULONG64)objMBlockArray + i);
-		
-		if (objMBlockAddress == (PVOID) MbBlock)
-		{
-			Index = i;
-			return (MB_HANDLE)Index;
-		}
-	}
-	return 0;
-}
-
-//
-// Find Gpar block from PARTITION_HANDLE structure for specifica GPA Page
-//
-
-PGPAR_OBJECT VidGetGparObjectForGpa(PVM_PROCESS_CONTEXT pPartitionHandle, PVM_LAYOUT pLayout, UINT64 GPA)
-{
-
-	UINT32 Index = 0;
-	PGPAR_BLOCK_HANDLE pGparBlockHandle;
-	PUINT64 pGparArray;
-	UINT64 uElement = 0;
-
-	PGPAR_OBJECT objGpar = NULL;
-
-	//
-	// The GPAR handle sits at a discovered offset in the context; its GparArray is at handle+0x8
-	// (confirmed) and the element count at a discovered offset (0x14 or 0x18) inside the handle.
-	//
-
-	pGparBlockHandle = (PGPAR_BLOCK_HANDLE)*(PVOID*)((PCHAR)pPartitionHandle + pLayout->GparHandleOffset);
-
-	if (pGparBlockHandle == 0)
-	{
-		KDbgPrintString("\tSomething wrong with offset of GparBlockHandle");
-		return NULL;
-	}
-
-	Index = *(PUINT32)((PCHAR)pGparBlockHandle + pLayout->GparCountOffset);
-	pGparArray = (PUINT64)pGparBlockHandle->GparArray;
-
-	if (pGparArray == 0)
-	{
-		KDbgPrintString("\tSomething wrong with offset of Gpar array");
-		return NULL;
-	}
-
-	for (LONG i = Index - 1; i >= 0; i--)
-	{
-		uElement = *((PUINT64)pGparArray + i);
-		if (uElement != 0)
-		{
-			objGpar = (PGPAR_OBJECT)uElement;
-
-			if ((GPA >= objGpar->GpaIndexStart) && (GPA <= objGpar->GpaIndexEnd))
-			{
-				return objGpar;
-			}
-		}
-	} // end for
-
-	if (!objGpar)
-		KDbgPrintString("\tGpar element wasn't found");
-
-	return objGpar;
-}
-
-//
 // Read memory block from Hyper-V container
 //
 
 BOOLEAN VidGetContainerMemoryBlock(PVM_PROCESS_CONTEXT pPartitionHandle, PVM_LAYOUT pLayout, PCHAR pBuffer, ULONG len, ULONG64 GPA)
 {
-	PGPAR_OBJECT objGpar = NULL;
 	BOOLEAN Ret = FALSE;
-	ULONG64 SourceAddress;
-	ULONG64 SomeGpa, VmmMemGpa;
-	ULONG64 uBlocks, uRemainBytes, i;
-
-	//DbgBreakPoint();
+	ULONG Done = 0;
 
 	if (g_vmmemHandle == NULL) {
-		Ret = FALSE;
+		return FALSE;
 	}
 
-	uBlocks = len / PAGE_SIZE;
-	uRemainBytes = len % PAGE_SIZE;
-
-	for (i = 0; i < uBlocks; i++)
-	{
-
-		objGpar = VidGetGparObjectForGpa(pPartitionHandle, pLayout, GPA+i);
-
-		if (objGpar == NULL) {
-			return FALSE;
-		}
+	while (Done < len) {
+		VID_GPA_RANGE Range;
+		ULONG64 Page = GPA + Done / PAGE_SIZE;
+		ULONG64 SomeGpa, VmmMemGpa, SourceAddress;
+		ULONG Chunk = len - Done < PAGE_SIZE ? len - Done : PAGE_SIZE;
 
 		//
 		// SomeGpaOffset / VmmMemGpaOffset are two fields that sit right after the objMBlock
-		// pointer inside the GPAR object, so they move with it - read them at the discovered
-		// offset, not a fixed one.
+		// pointer inside the GPAR object, so they move with it.
 		//
 
-		SomeGpa = *(PULONG64)((PCHAR)objGpar + pLayout->SomeGpaOffset);
-		VmmMemGpa = *(PULONG64)((PCHAR)objGpar + pLayout->VmmMemGpaOffset);
-		SourceAddress = (GPA + i - objGpar->GpaIndexStart - SomeGpa) * PAGE_SIZE + VmmMemGpa;
-		if (SomeGpa != 0) {
-			KDbgLog16("   objGpar->SomeGpaOffset", SomeGpa);
-		}
-		__try {
-			KeReadProcessMemory((PEPROCESS)g_vmmemHandle, (PVOID)SourceAddress, pBuffer + i * PAGE_SIZE, PAGE_SIZE);
-			Ret = TRUE;
-		}
-		__except(EXCEPTION_EXECUTE_HANDLER)
-		{
-			KDbgLog("   KeReadProcessMemory excpetion", GetExceptionCode());
-			Ret = FALSE;
-		}
-	}
-
-	if (uRemainBytes > 0) {
-
-		objGpar = VidGetGparObjectForGpa(pPartitionHandle, pLayout, GPA + uBlocks);
-
-		if (objGpar == NULL) {
+		if (!VidFindGpar(pPartitionHandle, pLayout, Page, &Range) ||
+			!VidReadField(Range.Gpar, pLayout->SomeGpaOffset, &SomeGpa) ||
+			!VidReadField(Range.Gpar, pLayout->VmmMemGpaOffset, &VmmMemGpa)) {
 			return FALSE;
 		}
+		SourceAddress = (Page - Range.FirstPage - SomeGpa) * PAGE_SIZE + VmmMemGpa;
 
-		SomeGpa = *(PULONG64)((PCHAR)objGpar + pLayout->SomeGpaOffset);
-		VmmMemGpa = *(PULONG64)((PCHAR)objGpar + pLayout->VmmMemGpaOffset);
-		SourceAddress = (GPA + uBlocks - objGpar->GpaIndexStart - SomeGpa) * PAGE_SIZE + VmmMemGpa;
-		if (SomeGpa != 0) {
-			//KDbgLog16("   pGparElement->SomeGpaOffset", SomeGpa);
+		__try {
+			Ret = NT_SUCCESS(KeReadProcessMemory((PEPROCESS)g_vmmemHandle, (PVOID)SourceAddress, pBuffer + Done, Chunk));
 		}
-
-		__try 
-		{
-			KeReadProcessMemory((PEPROCESS)g_vmmemHandle, (PVOID)SourceAddress, pBuffer + uBlocks * PAGE_SIZE, uRemainBytes);
-			Ret = TRUE;
-		}
-
-		__except (EXCEPTION_EXECUTE_HANDLER)
-		{
+		__except (EXCEPTION_EXECUTE_HANDLER) {
 			KDbgLog("   KeReadProcessMemory. Exception", GetExceptionCode());
 			Ret = FALSE;
 		}
+		Done += Chunk;
 	}
-	
+
 	return Ret;
 }
 
@@ -843,10 +327,11 @@ static BOOLEAN VidCopyHostRun(PPFN_NUMBER Pfns, ULONG Pages, PCHAR Dest)
 BOOLEAN VidGetFullVmMemoryBlock(PVM_PROCESS_CONTEXT pPartitionHandle, PVM_LAYOUT pLayout, PCHAR pBuffer, ULONG len, ULONG64 GPA)
 {
 	PPFN_NUMBER Pfns;
+	PVOID Scratch;
 	ULONG64 TotalPages = len / PAGE_SIZE;
 	ULONG64 i = 0;
-	ULONG64 HighestHostPfn;
 	ULONG Backed = 0, Unbacked = 0;
+	BOOLEAN Ok = TRUE;
 
 	if ((len % PAGE_SIZE) != 0) {
 		KDbgPrintString("Buffer Length must be paged size alignment");
@@ -854,81 +339,67 @@ BOOLEAN VidGetFullVmMemoryBlock(PVM_PROCESS_CONTEXT pPartitionHandle, PVM_LAYOUT
 		return FALSE;
 	}
 
-	HighestHostPfn = VidHighestHostPfn();
 	Pfns = (PPFN_NUMBER)HvmmPoolAlloc(VID_CLASSIC_RUN_MAX_PAGES * sizeof(PFN_NUMBER));
-	if (Pfns == NULL) {
+	Scratch = HvmmPoolAlloc(PAGE_SIZE);
+	if (Pfns == NULL || Scratch == NULL) {
+		HvmmPoolFree(Pfns);
+		HvmmPoolFree(Scratch);
 		g_LastReadFail.Step = HVMM_READ_FAIL_MDL;
 		return FALSE;
 	}
 
 	while (i < TotalPages) {
+		VID_GPA_RANGE Range;
 		ULONG64 Page = GPA + i;
-		ULONG64 RangeEnd;
-		PGPAR_OBJECT objGpar;
-		PMEMORY_BLOCK objMBlock = NULL;
-		PULONG64 pGuestGpaArray = NULL;
-		ULONG Step = 0;
-		ULONG Run = 0;
-
-		objGpar = VidGetGparObjectForGpa(pPartitionHandle, pLayout, Page);
-
-		if (objGpar == NULL || Page < objGpar->GpaIndexStart || Page > objGpar->GpaIndexEnd) {
-			Step = HVMM_READ_FAIL_NO_GPAR;
-		}
-		else if (objGpar->GpaIndexStart == objGpar->GpaIndexEnd) {
-			Step = HVMM_READ_FAIL_VMWP_RANGE;
-		}
-		else {
-			objMBlock = (PMEMORY_BLOCK)*(PVOID*)((PCHAR)objGpar + pLayout->ObjMblockOffset);
-			if (objMBlock == NULL) {
-				Step = HVMM_READ_FAIL_NO_MBLOCK;
-			}
-			else {
-				pGuestGpaArray = (PULONG64)*(PVOID*)((PCHAR)objMBlock + pLayout->GuestGpaArrayOffset);
-				if (pGuestGpaArray == NULL) {
-					Step = HVMM_READ_FAIL_NO_ARRAY;
-				}
-			}
-		}
+		ULONG64 Next;
+		ULONG Run;
+		ULONG Step = VidFindBackedRange(pPartitionHandle, pLayout, Page, &Range);
 
 		if (Step == 0) {
-			RangeEnd = objGpar->GpaIndexEnd;
-			if (RangeEnd > GPA + TotalPages - 1) {
-				RangeEnd = GPA + TotalPages - 1;
-			}
-			while (Page + Run <= RangeEnd && Run < VID_CLASSIC_RUN_MAX_PAGES) {
-				ULONG64 HostPfn = *(PULONG)((PCHAR)pGuestGpaArray + 0x10 * (Page + Run - objGpar->GpaIndexStart));
-				if (HostPfn == 0 || HostPfn > HighestHostPfn) {
-					break;
-				}
-				Pfns[Run] = (PFN_NUMBER)HostPfn;
-				Run++;
-			}
-			if (Run == 0) {
-				Step = HVMM_READ_FAIL_NO_GPAR;
-			}
-		}
+			//
+			// Copy the backed runs of this range. An entry with no frame is a hole of one page.
+			//
 
-		if (Step != 0) {
-			if (Unbacked == 0) {
-				g_LastReadFail.Step = Step;
-				g_LastReadFail.FailPage = Page;
+			Next = Range.LastPage - GPA;
+			Next = Next < TotalPages ? Next + 1 : TotalPages;
+			while (i < Next) {
+				ULONG Want = Next - i < VID_CLASSIC_RUN_MAX_PAGES ? (ULONG)(Next - i) : (ULONG)VID_CLASSIC_RUN_MAX_PAGES;
+
+				Run = VidReadHostFrames(&Range, GPA + i, Want, Pfns, Scratch);
+				if (Run == 0) {
+					if (Unbacked++ == 0) {
+						g_LastReadFail.Step = HVMM_READ_FAIL_NO_GPAR;
+						g_LastReadFail.FailPage = GPA + i;
+					}
+					i++;
+					continue;
+				}
+				if (!VidCopyHostRun(Pfns, Run, pBuffer + i * PAGE_SIZE)) {
+					g_LastReadFail.FailPage = GPA + i;
+					Ok = FALSE;
+					goto Exit;
+				}
+				Backed += Run;
+				i += Run;
 			}
-			Unbacked++;
-			i++;
 			continue;
 		}
 
-		if (!VidCopyHostRun(Pfns, Run, pBuffer + i * PAGE_SIZE)) {
-			g_LastReadFail.FailPage = Page;
-			HvmmPoolFree(Pfns);
-			return FALSE;
-		}
-		Backed += Run;
-		i += Run;
-	}
+		//
+		// No host pages here: leave zeros up to the next range.
+		//
 
-	HvmmPoolFree(Pfns);
+		if (Unbacked == 0) {
+			g_LastReadFail.Step = Step;
+			g_LastReadFail.FailPage = Page;
+		}
+		Next = Range.ResumePage - GPA;
+		if (Next > TotalPages) {
+			Next = TotalPages;
+		}
+		Unbacked += (ULONG)(Next - i);
+		i = Next;
+	}
 
 	g_LastReadFail.Backed = Backed;
 	g_LastReadFail.Unbacked = Unbacked;
@@ -937,10 +408,13 @@ BOOLEAN VidGetFullVmMemoryBlock(PVM_PROCESS_CONTEXT pPartitionHandle, PVM_LAYOUT
 		if (g_LastReadFail.Step == 0) {
 			g_LastReadFail.Step = HVMM_READ_FAIL_ALL_UNBACKED;
 		}
-		return FALSE;
+		Ok = FALSE;
 	}
 
-	return TRUE;
+Exit:
+	HvmmPoolFree(Pfns);
+	HvmmPoolFree(Scratch);
+	return Ok;
 }
 
 //
@@ -950,22 +424,24 @@ BOOLEAN VidGetFullVmMemoryBlock(PVM_PROCESS_CONTEXT pPartitionHandle, PVM_LAYOUT
 
 PVOID VidFindVmmemHandle(PVM_PROCESS_CONTEXT pHandle)
 {
-	ULONG i = 0;
-	PULONG pPartitiionArea = (PULONG) pHandle;
-	PVOID pResult = NULL;
+	ULONG off;
 
-	//DbgBreakPoint();
+	//
+	// Ends at the first byte of the context that is not there: its size moves with the build.
+	//
 
-	for (i = 0x3C00 / sizeof(ULONG); i < 0x5000; i += 0x1) 
-	{
-		
-		if (pPartitiionArea[i] == PRCS_TAG) 
-		{
-			pResult = (PVOID)*(PULONG64)((PUCHAR)&pPartitiionArea[i]+0x18);
+	for (off = 0x3C00; off < 0x14000; off += sizeof(ULONG)) {
+		ULONG Tag;
+		PVOID Process;
+
+		if (!VidReadField(pHandle, off, &Tag)) {
 			break;
 		}
+		if (Tag == PRCS_TAG) {
+			return VidReadField(pHandle, off + 0x18, &Process) ? Process : NULL;
+		}
 	}
-	return pResult;
+	return NULL;
 }
 
 //
@@ -1032,15 +508,21 @@ BOOLEAN VidInternalReadMemory(PCHAR pBuffer, ULONG len)
 		// old vmmem read path, gated on the fixed VmType field as before.
 		//
 
-		VidResolveLayout(pPartitionHandle, &Layout);
-
-		if (Layout.IsFullVm)
+		if (!VidResolveLayout(pPartitionHandle, &Layout))
+		{
+			g_LastReadFail.Step = HVMM_READ_FAIL_NO_CONTEXT;
+		}
+		else if (Layout.IsFullVm && !VidIsPartitionId(pPartitionHandle, &Layout, GpaInfo.PartitionId))
+		{
+			g_LastReadFail.Step = HVMM_READ_FAIL_WRONG_VM;
+		}
+		else if (Layout.IsFullVm)
 		{
 			Ret = VidGetFullVmMemoryBlock(pPartitionHandle, &Layout, pBuffer, len, GPA);
 		}
 		else
 		{
-			switch (pPartitionHandle->VmType)
+			switch (VidReadVmType(pPartitionHandle))
 			{
 			case VidVmTypeDockerHyperVContainerUserName:
 			case VidVmTypeDockerHyperVContainerGUID:
@@ -1096,40 +578,6 @@ BOOLEAN VidQueryMappingSupport(PCHAR pBuffer, ULONG inLen, ULONG outLen, PULONG 
 	RtlCopyMemory(pBuffer, &Output, sizeof(Output));
 	*pBytesReturned = sizeof(Output);
 	return TRUE;
-}
-
-//
-// Highest page frame of host RAM, from the memory manager's own range table. Learned once.
-// A guest-to-host entry that points past it is not RAM (device memory, or garbage from a
-// layout we misread) and is never handed to the memory manager.
-//
-
-static ULONG64 g_HighestHostPfn = 0;
-
-static ULONG64 VidHighestHostPfn(VOID)
-{
-	PPHYSICAL_MEMORY_RANGE Ranges;
-	ULONG i;
-	ULONG64 Highest = 0;
-
-	if (g_HighestHostPfn != 0) {
-		return g_HighestHostPfn;
-	}
-
-	Ranges = MmGetPhysicalMemoryRanges();
-	if (Ranges == NULL) {
-		return 0;
-	}
-	for (i = 0; Ranges[i].BaseAddress.QuadPart != 0 || Ranges[i].NumberOfBytes.QuadPart != 0; i++) {
-		ULONG64 End = ((ULONG64)Ranges[i].BaseAddress.QuadPart + (ULONG64)Ranges[i].NumberOfBytes.QuadPart - 1) / PAGE_SIZE;
-		if (End > Highest) {
-			Highest = End;
-		}
-	}
-	ExFreePool(Ranges);
-
-	g_HighestHostPfn = Highest;
-	return Highest;
 }
 
 //
@@ -1265,10 +713,10 @@ BOOLEAN VidMapGpaRange(PFILE_OBJECT FileObject, PCHAR pBuffer, ULONG inLen, ULON
 	PHVMM_GPA_MAPPING pMapping = NULL;
 	PMDL pMDL = NULL;
 	PPFN_NUMBER pPfnArray;
+	PVOID Scratch;
 	PVOID UserVa = NULL;
-	UINT64 GpaStartPage, TotalPages, MappedPages, i;
+	UINT64 GpaStartPage, TotalPages, MappedPages;
 	UINT64 MappedBytes;
-	UINT64 HighestHostPfn;
 	KIRQL OldIrql;
 
 	*pBytesReturned = 0;
@@ -1298,12 +746,6 @@ BOOLEAN VidMapGpaRange(PFILE_OBJECT FileObject, PCHAR pBuffer, ULONG inLen, ULON
 
 	GpaStartPage = Input.GpaStart / PAGE_SIZE;
 	TotalPages = Input.Length / PAGE_SIZE;
-
-	HighestHostPfn = VidHighestHostPfn();
-	if (HighestHostPfn == 0) {
-		KDbgPrintString("VidMapGpaRange: host memory ranges unavailable");
-		return FALSE;
-	}
 
 	//
 	// KernelMode on purpose, like every other partition lookup in this driver: hvlib hands
@@ -1336,8 +778,7 @@ BOOLEAN VidMapGpaRange(PFILE_OBJECT FileObject, PCHAR pBuffer, ULONG inLen, ULON
 	// the VmType field at a fixed offset (which moves), and hands back the offsets we walk below.
 	//
 
-	VidResolveLayout(pPartitionHandle, &Layout);
-	if (!Layout.IsFullVm) {
+	if (!VidResolveLayout(pPartitionHandle, &Layout) || !Layout.IsFullVm) {
 		KDbgPrintString("VidMapGpaRange: partition is not a full VM");
 		ObDereferenceObject(objVmPartition);
 		return FALSE;
@@ -1354,75 +795,35 @@ BOOLEAN VidMapGpaRange(PFILE_OBJECT FileObject, PCHAR pBuffer, ULONG inLen, ULON
 		ObDereferenceObject(objVmPartition);
 		return FALSE;
 	}
+	Scratch = HvmmPoolAlloc(PAGE_SIZE);
+	if (Scratch == NULL) {
+		IoFreeMdl(pMDL);
+		ObDereferenceObject(objVmPartition);
+		return FALSE;
+	}
 	pPfnArray = MmGetMdlPfnArray(pMDL);
 
+	//
+	// Ranges that follow each other are joined. The first page with no frame in host RAM ends
+	// the prefix, so device memory is never mapped cached.
+	//
+
 	MappedPages = 0;
-	i = 0;
-	__try {
-		while (i < TotalPages) {
-			UINT64 GpaPage = GpaStartPage + i;
-			UINT64 RangeEnd;
-			PGPAR_OBJECT objGpar;
-			PMEMORY_BLOCK objMBlock;
-			PULONG64 pGuestGpaArray;
-			BOOLEAN Unbacked = FALSE;
+	while (MappedPages < TotalPages) {
+		VID_GPA_RANGE Range;
+		UINT64 Page = GpaStartPage + MappedPages;
+		ULONG Run;
 
-			//
-			// One GPAR lookup per range, not per page: the lookup walks the whole GPAR array.
-			// It also does not return NULL for a GPA outside every range but the last range it
-			// looked at, so the bounds are checked here. A descriptor whose start equals its
-			// end is a vmwp.exe range, not host backed.
-			//
-
-			objGpar = VidGetGparObjectForGpa(pPartitionHandle, &Layout, GpaPage);
-			if (objGpar == NULL ||
-				GpaPage < objGpar->GpaIndexStart ||
-				GpaPage > objGpar->GpaIndexEnd ||
-				objGpar->GpaIndexStart == objGpar->GpaIndexEnd) {
-				break;
-			}
-
-			//
-			// objMBlock and the host-PFN array live at discovered offsets (see VidResolveLayout).
-			//
-
-			objMBlock = (PMEMORY_BLOCK)*(PVOID*)((PCHAR)objGpar + Layout.ObjMblockOffset);
-			if (objMBlock == NULL) {
-				break;
-			}
-			pGuestGpaArray = (PULONG64)*(PVOID*)((PCHAR)objMBlock + Layout.GuestGpaArrayOffset);
-			if (pGuestGpaArray == NULL) {
-				break;
-			}
-
-			RangeEnd = objGpar->GpaIndexEnd;
-			if (RangeEnd > GpaStartPage + TotalPages - 1) {
-				RangeEnd = GpaStartPage + TotalPages - 1;
-			}
-
-			//
-			// A frame outside every host RAM range (past the end, or in a gap such as the
-			// PCI hole) is treated like an unbacked page: it ends the prefix, so device
-			// memory is never mapped cached.
-			//
-
-			for (; GpaPage <= RangeEnd; GpaPage++, i++) {
-				ULONG64 HostPfn = *(PULONG)((PCHAR)pGuestGpaArray + 0x10 * (GpaPage - objGpar->GpaIndexStart));
-				if (HostPfn == 0 || HostPfn > HighestHostPfn || !MapGuardIsHostRam(HostPfn)) {
-					Unbacked = TRUE;
-					break;
-				}
-				pPfnArray[i] = (PFN_NUMBER)HostPfn;
-				MappedPages++;
-			}
-			if (Unbacked) {
-				break;
-			}
+		if (VidFindBackedRange(pPartitionHandle, &Layout, Page, &Range) != 0) {
+			break;
+		}
+		Run = VidReadHostFrames(&Range, Page, (ULONG)(TotalPages - MappedPages), pPfnArray + MappedPages, Scratch);
+		MappedPages += Run;
+		if (Run == 0 || Page + Run <= Range.LastPage) {
+			break;
 		}
 	}
-	__except (EXCEPTION_EXECUTE_HANDLER) {
-		KDbgLog("VidMapGpaRange: exception resolving host frames", GetExceptionCode());
-	}
+	HvmmPoolFree(Scratch);
 
 	if (MappedPages == 0) {
 		IoFreeMdl(pMDL);
@@ -1591,9 +992,8 @@ BOOLEAN VidGetMBlockInfo(PCHAR pBuffer, ULONG len)
     PPARTITION_INFO pPartitionInfo;
     PVM_PROCESS_CONTEXT pPartitionHandle;
 	VM_LAYOUT Layout;
-	ULONG64 i;
-	PMEMORY_BLOCK_ARRAY objMBlockArray;
-	PMEMORY_BLOCK objMBlock;
+	ULONG64 i, Count, BitMapSize;
+	PCHAR objMBlockArray, objMBlock;
 
     pPartitionInfo = (PPARTITION_INFO)pBuffer;
 
@@ -1613,19 +1013,21 @@ BOOLEAN VidGetMBlockInfo(PCHAR pBuffer, ULONG len)
     {
         pPartitionHandle = (PVM_PROCESS_CONTEXT)((PCHAR)objVmPartition->FsContext - 1);
 
-		VidResolveLayout(pPartitionHandle, &Layout);
-		objMBlockArray = (PMEMORY_BLOCK_ARRAY)*(PVOID*)((PCHAR)pPartitionHandle + Layout.MblockArrayOffset);
-
-		if (objMBlockArray == 0 || *(PULONG)objMBlockArray == 0) {
+		if (!VidResolveLayout(pPartitionHandle, &Layout) ||
+			!VidReadField(pPartitionHandle, Layout.MblockArrayOffset, &objMBlockArray) ||
+			!VidReadField(objMBlockArray, 0, &Count)) {
 			KDbgPrintString("Something wrong with objMBlockArray offset");
 			ObDereferenceObject(objVmPartition);
 			return FALSE;
 		}
 
-		for (i = 1; i < objMBlockArray->Count; i++) // start from 2nd element
+		for (i = 1; i < Count; i++) // start from 2nd element
 		{
-			objMBlock = (PMEMORY_BLOCK) *((PULONG64)objMBlockArray + i);
-			KDbgLog16("MBlock.BitMapSize ", objMBlock->BitMapSize01);
+			if (!VidReadField(objMBlockArray, i * sizeof(PVOID), &objMBlock) ||
+				!VidReadField(objMBlock, FIELD_OFFSET(MEMORY_BLOCK, BitMapSize01), &BitMapSize)) {
+				break;
+			}
+			KDbgLog16("MBlock.BitMapSize ", BitMapSize);
 		}
     }
 
@@ -1668,14 +1070,14 @@ BOOLEAN VidGetGparBlockInfoFromGPA(PCHAR pBuffer, ULONG len)
 
 	PGPAR_BLOCK_INFO pGparBlockInfo;
     PVM_PROCESS_CONTEXT pPartitionHandle;
-    PGPAR_BLOCK_HANDLE pGparBlockHandle;
-    PGPAR_OBJECT pGparElement;
-    PMEMORY_BLOCK objMBlock;
+    PCHAR pGparBlockHandle, objMBlock;
+    VID_GPA_RANGE Range;
     VM_LAYOUT Layout;
     UINT64 GPA;
     BOOLEAN Ret = FALSE;
 
     UINT32 Index = 0;
+    ULONG MbHandle = 0;
 
     pGparBlockInfo = (PGPAR_BLOCK_INFO)pBuffer;
     GPA = pGparBlockInfo->GPA;
@@ -1700,29 +1102,19 @@ BOOLEAN VidGetGparBlockInfoFromGPA(PCHAR pBuffer, ULONG len)
         pPartitionHandle = (PVM_PROCESS_CONTEXT)((PCHAR)objVmPartition->FsContext - 1);
 
 		//
-		// Resolve the layout, then let VidGetGparObjectForGpa walk the GPAR array at the
-		// discovered offsets. The GPAR handle is only kept here for the reported Count.
+		// The GPAR handle is only read here for the reported Count.
 		//
 
-		VidResolveLayout(pPartitionHandle, &Layout);
-		pGparBlockHandle = (PGPAR_BLOCK_HANDLE)*(PVOID*)((PCHAR)pPartitionHandle + Layout.GparHandleOffset);
-
-		if (pGparBlockHandle == 0)
+		if (VidResolveLayout(pPartitionHandle, &Layout) &&
+			VidReadField(pPartitionHandle, Layout.GparHandleOffset, &pGparBlockHandle) &&
+			VidReadField(pGparBlockHandle, Layout.GparCountOffset, &Index) &&
+			VidFindGpar(pPartitionHandle, &Layout, GPA, &Range))
 		{
-			KDbgPrintString("\tSomething wrong with offset of GparBlockHandle");
-			ObDereferenceObject(objVmPartition);
-			return FALSE;
-		}
-
-        Index = *(PUINT32)((PCHAR)pGparBlockHandle + Layout.GparCountOffset);
-
-		pGparElement = VidGetGparObjectForGpa(pPartitionHandle, &Layout, GPA);
-		if (pGparElement != NULL &&
-			GPA >= pGparElement->GpaIndexStart && GPA <= pGparElement->GpaIndexEnd)
-		{
-			objMBlock = (PMEMORY_BLOCK)*(PVOID*)((PCHAR)pGparElement + Layout.ObjMblockOffset);
-			pGparBlockInfo->MemoryBlockPageIndex = GPA - pGparElement->GpaIndexStart;
-			pGparBlockInfo->MbHandle = (MB_HANDLE)(objMBlock != NULL ? objMBlock->MbHandle : 0);
+			if (VidReadField(Range.Gpar, Layout.ObjMblockOffset, &objMBlock)) {
+				VidReadField(objMBlock, VID_MB_HANDLE_OFFSET, &MbHandle);
+			}
+			pGparBlockInfo->MemoryBlockPageIndex = GPA - Range.FirstPage;
+			pGparBlockInfo->MbHandle = (MB_HANDLE)(ULONG_PTR)MbHandle;
 			pGparBlockInfo->Count = Index;
 			Ret = TRUE;
 		}
@@ -2055,7 +1447,10 @@ BOOLEAN VidGetFriendlyPartitionName(PCHAR pBuffer, ULONG len)
 		// 2018 fallback offsets in place, so the copy still runs (same as before).
 		//
 
-		VidResolveLayout(pPartitionHandle, &Layout);
+		if (!VidResolveLayout(pPartitionHandle, &Layout)) {
+			ObDereferenceObject(objVmPartition);
+			return FALSE;
+		}
 		VidFillLayoutReport((PCHAR)pPartitionHandle, &Layout, &g_LastEnumLayout);
 
 		//
@@ -2078,27 +1473,15 @@ BOOLEAN VidGetFriendlyPartitionName(PCHAR pBuffer, ULONG len)
 		// that ends early cannot fault. Then the fields hvlib reads at fixed places.
 		//
 
-		{
-			ULONG copied = 0;
-			PCHAR src = (PCHAR)pPartitionHandle + Layout.NameOffset;
-			ULONG window = len < VID_VM_INFO_NAME_WINDOW_BYTES ? len : VID_VM_INFO_NAME_WINDOW_BYTES;
-
-			while (copied < window && VidProbe(src + copied)) {
-				ULONG chunk = PAGE_SIZE - (((ULONG_PTR)src + copied) & (PAGE_SIZE - 1));
-				if (chunk > window - copied) {
-					chunk = window - copied;
-				}
-				RtlCopyMemory(pBuffer + copied, src + copied, chunk);
-				copied += chunk;
-			}
-		}
+		VidReadKernelPrefix(pBuffer, (PCHAR)pPartitionHandle + Layout.NameOffset,
+			len < VID_VM_INFO_NAME_WINDOW_BYTES ? len : VID_VM_INFO_NAME_WINDOW_BYTES);
 
 		if (len >= sizeof(VID_VM_INFO)) {
-			PUCHAR guid = (PUCHAR)pPartitionHandle + Layout.PartitionIdOffset + sizeof(HV_PARTITION_ID);
+			UCHAR guid[16];
 
-			RtlCopyMemory(&pVmInfo->PartitionId, ((PCHAR)pPartitionHandle + Layout.PartitionIdOffset), sizeof(pVmInfo->PartitionId));
+			VidReadField(pPartitionHandle, Layout.PartitionIdOffset, &pVmInfo->PartitionId);
 
-			if (VidProbe(guid) && VidProbe(guid + 15)) {
+			if (VidReadField(pPartitionHandle, Layout.PartitionIdOffset + sizeof(HV_PARTITION_ID), &guid)) {
 				RtlStringCchPrintfW(pVmInfo->VmGuidString, RTL_NUMBER_OF(pVmInfo->VmGuidString),
 					L"%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X",
 					*(PULONG)guid, *(PUSHORT)(guid + 4), *(PUSHORT)(guid + 6),
@@ -2127,7 +1510,7 @@ BOOLEAN VidGetFriendlyPartitionName(PCHAR pBuffer, ULONG len)
 			// grab the vmmem handle for the ones that read through it, exactly as before.
 			//
 
-			switch (pPartitionHandle->VmType)
+			switch (VidReadVmType(pPartitionHandle))
 			{
 			case VidVmTypeContainer:
 				KDbgPrintString("Partition is container (WDAG or Windows Sandbox)");

@@ -27,6 +27,9 @@
     <ClCompile Include="mapguard.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="partition.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="vid.c">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -44,6 +47,9 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="partition.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="mWin.h">
       <Filter>Header Files</Filter>
     </ClInclude>

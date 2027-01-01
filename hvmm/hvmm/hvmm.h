@@ -343,12 +343,13 @@ typedef struct _HVMM_IOCTL_STAT {
 #define HVMM_READ_FAIL_LENGTH       4   // output length not page aligned
 #define HVMM_READ_FAIL_NO_GPAR      5   // a page is outside every GPA range
 #define HVMM_READ_FAIL_VMWP_RANGE   6   // a page sits in a vmwp.exe descriptor
-#define HVMM_READ_FAIL_NO_MBLOCK    7   // objMBlock is NULL
-#define HVMM_READ_FAIL_NO_ARRAY     8   // host-PFN array is NULL
+#define HVMM_READ_FAIL_NO_MBLOCK    7   // no memory block of this partition behind the range
+#define HVMM_READ_FAIL_NO_ARRAY     8   // no readable host-PFN array
 #define HVMM_READ_FAIL_MDL          9   // IoAllocateMdl failed
 #define HVMM_READ_FAIL_MAP          10  // MmMapLockedPagesSpecifyCache failed
 #define HVMM_READ_FAIL_EXCEPTION    11  // the copy faulted
 #define HVMM_READ_FAIL_ALL_UNBACKED 12  // no page of the block was host backed
+#define HVMM_READ_FAIL_WRONG_VM     13  // the handle is a partition other than the one the request names
 
 typedef struct _HVMM_LAST_READ_FAIL {
 	UINT64 Handle;
@@ -415,7 +416,8 @@ typedef struct _HVMM_FILE_CONTEXT {
 } HVMM_FILE_CONTEXT, *PHVMM_FILE_CONTEXT;
 
 //
-// Internal vid.sys structures
+// Internal vid.sys structures. For reference: partition.c reads them by offset, and nothing
+// else may dereference a pointer to one.
 //
 
 typedef struct _PARTITION_INFO {
@@ -464,47 +466,6 @@ typedef struct _MEMORY_BLOCK_ARRAY {
 	PULONG64 ArrayStart; // @ +0x8. Start point to block of pointers to MBlock structures. fixed
 } MEMORY_BLOCK_ARRAY, *PMEMORY_BLOCK_ARRAY;
 
-//
-// Signatures VidResolveLayout scans for. Each is the first 4 bytes of a vid.sys
-// structure, little endian. They do NOT move between Windows builds (the game engine
-// writes them verbatim), so they are the stable anchor the moving offsets are found by.
-//   "Prtn" = partition context, "Gpar" = one GPA range, "Mb  " = one memory block.
-//
-#define VID_SIG_PRTN 0x6e747250UL
-#define VID_SIG_GPAR 0x72617047UL
-#define VID_SIG_MB   0x2020624dUL
-
-//
-// Where every moving field of one partition sits, discovered at run time.
-//
-// vid.sys is recompiled by Windows updates and every offset below moves with it, so we do
-// NOT read them at the fixed 2018 positions the struct comments give (those are the fallback
-// only). Instead we scan each structure for its signature
-// (the vid.sys structures carry them). The offsets are the
-// same for every partition on one host (they are vid.sys-build constants), so they are found
-// once and cached; IsFullVm is re-checked per partition because it depends on that partition.
-//
-// Displacements are bytes: Name/PartitionId/MblockArray/GparHandle are into the "Prtn"
-// context; ObjMblock/SomeGpa/VmmMemGpa are into a "Gpar" object; GuestGpaArray is into a
-// "Mb  " block; GparCount is into the GPAR_BLOCK_HANDLE.
-//
-typedef struct _VM_LAYOUT {
-	PVOID   Context;             // partition context these offsets were validated against (cache key)
-	BOOLEAN Resolved;            // context is a "Prtn" partition and all required offsets are known
-	BOOLEAN IsFullVm;            // shape is a full, host-page-backed VM (not a container / exo partition)
-	ULONG   ScanFlags;           // VID_SCAN_* bits: which scans found their field
-	ULONG   UsrVmType;           // USR_VM_TYPE reported to user mode (see enum), derived from the shape
-	ULONG   NameOffset;          // FriendlyName (inline UTF-16) inside the context
-	ULONG   PartitionIdOffset;   // HV_PARTITION_ID inside the context (= NameOffset + 0x200)
-	ULONG   MblockArrayOffset;   // MEMORY_BLOCK_ARRAY pointer inside the context
-	ULONG   GparHandleOffset;    // GPAR_BLOCK_HANDLE pointer inside the context
-	ULONG   GparCountOffset;     // CountInGparArray inside the GPAR_BLOCK_HANDLE (0x14 for "Prtn", else 0x18)
-	ULONG   ObjMblockOffset;     // MEMORY_BLOCK pointer inside a GPAR_OBJECT
-	ULONG   SomeGpaOffset;       // ULONG64 inside a GPAR_OBJECT (= ObjMblockOffset + 0x8), used by containers
-	ULONG   VmmMemGpaOffset;     // ULONG64 inside a GPAR_OBJECT (= ObjMblockOffset + 0x10), used by containers
-	ULONG   GuestGpaArrayOffset; // host-PFN array pointer inside a MEMORY_BLOCK
-} VM_LAYOUT, *PVM_LAYOUT;
-
 // The partition context is reached as (FILE_OBJECT->FsContext - 1). Every field below except
 // the signature moves between Windows builds; VidResolveLayout finds the live position.
 typedef struct _VM_PROCESS_CONTEXT {
@@ -533,6 +494,8 @@ typedef struct _EPROCESS_INTERNALS {
 	ULONG EprocessSignaturesOffset;
 	ULONG EprocessMitigationsOffset;
 } EPROCESS_INTERNALS, *PEPROCESS_INTERNALS;
+
+#include "partition.h"
 
 //
 // vid.c
@@ -575,8 +538,6 @@ VOID MapGuardUnregisterContext(PHVMM_FILE_CONTEXT pFileContext);
 PEPROCESS MapGuardFindVmwp(PFILE_OBJECT Partition);
 BOOLEAN MapGuardIsHostRam(ULONG64 Pfn);
 NTSTATUS MapGuardVerify(PFILE_OBJECT FileObject, PCHAR pBuffer, ULONG outLen, PULONG pBytesReturned);
-BOOLEAN VidResolveLayout(PVM_PROCESS_CONTEXT pPartitionHandle, PVM_LAYOUT pLayout);
-PGPAR_OBJECT VidGetGparObjectForGpa(PVM_PROCESS_CONTEXT pPartitionHandle, PVM_LAYOUT pLayout, UINT64 GPA);
 BOOLEAN VidGetContainerMemoryBlock(PVM_PROCESS_CONTEXT pPartitionHandle, PVM_LAYOUT pLayout, PCHAR pBuffer, ULONG len, ULONG64 GPA);
 
 //

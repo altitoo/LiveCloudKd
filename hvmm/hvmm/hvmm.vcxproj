@@ -184,6 +184,7 @@
     <ClCompile Include="Injection.c" />
     <ClCompile Include="mapguard.c" />
     <ClCompile Include="misc.c" />
+    <ClCompile Include="partition.c" />
     <ClCompile Include="ProcessPatch.c" />
     <ClCompile Include="vid.c" />
   </ItemGroup>
@@ -192,6 +193,7 @@
     <ClInclude Include="hvmm.h" />
     <ClInclude Include="hv.h" />
     <ClInclude Include="mWin.h" />
+    <ClInclude Include="partition.h" />
   </ItemGroup>
   <ItemGroup>
     <MASM Include="AMD64.asm" />
